@@ -136,6 +136,13 @@ cnc_params_default = {
     #   the HMF/abundance/backward-conv path is the same JAX code. cosmo_model "mnu" only.
     "camb_accuracy_boost": 1.0,      # CAMB AccuracyBoost (1.0: retrieved linear P(k) converged to 1e-4, ~1.4 s/call; 2.0: ~3.9 s)
     "camb_pk_var": "delta_tot",      # linear P(k) variable fed to sigma(M): "delta_tot" (total matter, the PKL emulator's convention) or "delta_nonu" (cdm+baryons)
+    # Analytic primordial rescaling (cosmology_tool "classy_sz_jax"): the emulators are evaluated
+    #   at a fixed reference (ln10^10 A_s, n_s) inside their training range and the linear P(k) is
+    #   multiplied by (A_s/A_s') (k/0.05 Mpc^-1)^(n_s - n_s'), which is exact in linear theory, so
+    #   A_s and n_s may take any value. sigma_8 is then the top-hat sigma(8 Mpc/h) of that P(k).
+    "emulator_primordial_rescaling": False,
+    "emulator_primordial_lnAs_ref": 3.0,     # reference ln(10^10 A_s)
+    "emulator_primordial_ns_ref": 0.96,      # reference n_s
     "M_min": 5e13,
     "M_max": 5e15,
     "M_min_extended": None,

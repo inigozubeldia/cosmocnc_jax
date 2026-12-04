@@ -214,9 +214,23 @@ class cosmology_model:
                 classy_init_params['Omega_Lambda'] = 0.
                 classy_init_params['w0_fld'] = self.cosmo_params["w0"]
 
+            # Primordial rescaling: the option is read here, before anything is evaluated, so
+            # that no network is evaluated at the requested (A_s, n_s), also at construction.
+            self._primordial_rescaling = bool(self.cnc_params.get("emulator_primordial_rescaling", False))
+            if self._primordial_rescaling:
+                self._lnAs_ref = float(self.cnc_params.get("emulator_primordial_lnAs_ref", 3.0))
+                self._ns_ref = float(self.cnc_params.get("emulator_primordial_ns_ref", 0.96))
+                classy_init_params['n_s'] = self._ns_ref
+
             # Step 1: If sigma_8 is the amplitude parameter, first do a non-JAX init
             # to find A_s (find_As doesn't work in JAX mode due to emulator API mismatch)
-            if self.amplitude_parameter == "sigma_8":
+            if self._primordial_rescaling:
+                # no iterative solve: in the "sigma_8" mode A_s is set in closed form by
+                # _extract_derived_from_jax below; the reference amplitude is a placeholder
+                if self.amplitude_parameter == "sigma_8":
+                    self.cosmo_params["A_s"] = float(np.exp(self._lnAs_ref) / 1e10)
+                self.As = self.cosmo_params["A_s"]
+            elif self.amplitude_parameter == "sigma_8":
                 classy_init_params_nonjax = dict(classy_init_params)
                 classy_init_params_nonjax.pop('jax', None)
                 classy_init_params_nonjax['sigma8'] = self.cosmo_params["sigma_8"]
@@ -234,7 +248,8 @@ class cosmology_model:
 
             # Step 2: Re-initialize with JAX mode using A_s
             self.classy = Class_sz()
-            classy_init_params['ln10^{10}A_s'] = np.log(self.cosmo_params["A_s"]*1e10)
+            classy_init_params['ln10^{10}A_s'] = (self._lnAs_ref if self._primordial_rescaling
+                                                  else np.log(self.cosmo_params["A_s"]*1e10))
             self.classy.set(classy_init_params)
 
             self.logger.info('computing class_szfast (JAX mode)')
@@ -281,10 +296,12 @@ class cosmology_model:
             self._emu, self._emu_param_orders, self._z_interp = init_emulators(
                 self.cnc_params['cosmo_model'])
             self._pk_power_fac, self._k_arr = extract_pk_power_fac(
-                self._emu, self._emu_param_orders, self.classy, self._pvd)
+                self._emu, self._emu_param_orders, self.classy,
+                self._pvd_at_primordial_ref() if self._primordial_rescaling else self._pvd)
             self._predict_H, self._predict_DA, self._predict_pk_batch, self._predict_der = \
                 make_predict_fns(self._emu, self._emu_param_orders,
                                  self._z_interp, self._pk_power_fac)
+            self._init_primordial_rescaling()
             lnAs_index = self._emu_param_orders['der'].index('ln10^{10}A_s')
             self._find_lnAs = make_sigma8_solver(self._emu['der'], lnAs_index)
             self._sigma8_of_lnAs = make_sigma8_function(self._emu['der'], lnAs_index)
@@ -297,12 +314,7 @@ class cosmology_model:
             self._extract_derived_from_jax()
 
             # Create JAX-compatible wrapper for background/power spectrum
-            self.power_spectrum = classy_sz_jax_cosmo(self.classy, self.cosmo_params, self._pvd)
-            self.background_cosmology = classy_sz_jax_cosmo(self.classy, self.cosmo_params, self._pvd)
-            if hasattr(self, '_predict_H'):
-                self.background_cosmology._predict_H = self._predict_H
-                self.background_cosmology._h_param_order = self._emu_param_orders['h']
-            self.background_cosmology.H0.value = self.cosmo_params["h"]*100.
+            self._build_classy_sz_jax_wrappers()
 
             # Mass conversion functions still go through C code (not in hot path)
             self.get_m500c_to_m200c_at_z_and_M = np.vectorize(self.classy.get_m500c_to_m200c_at_z_and_M)
@@ -334,6 +346,9 @@ class cosmology_model:
                 self.cosmo_params["Ob0"] = self.cosmo_params["Ob0h2"] / self.cosmo_params["h"]**2
                 self.cosmo_params["Oc0h2"] = (self.cosmo_params["Om0"] - self.cosmo_params["Ob0"]) * self.cosmo_params["h"]**2
 
+            if bool(self.cnc_params.get("emulator_primordial_rescaling", False)):
+                raise NotImplementedError("emulator_primordial_rescaling is implemented for "
+                                          "cosmology_tool='classy_sz_jax' only")
             self._build_params_values_dict()
             self._init_hmfast_cosmology()
 
@@ -435,12 +450,94 @@ class cosmology_model:
                 f"(the emulated sigma_8 is not monotonic inside [{self._LNAS_MIN}, {self._LNAS_MAX}])")
         return lnAs
 
+    # ---- Analytic primordial rescaling (cnc_params["emulator_primordial_rescaling"]) ----------
+    # See emulators.make_predict_fns_primordial_rescaling. The networks are evaluated at a fixed
+    # reference (ln10^10 A_s, n_s) inside their training range; the linear P(k) is rescaled in
+    # closed form to the requested (A_s, n_s), which may then take any value. sigma_8 is DEFINED
+    # as the top-hat sigma(8 Mpc/h) of the rescaled z = 0 P(k) (the spectrum the mass function is
+    # fed), so the sigma_8 <-> A_s relation is exact: sigma_8^2 is proportional to A_s at fixed
+    # other parameters, and no iterative solve is made in the "sigma_8" amplitude mode.
+
+    def _init_primordial_rescaling(self):
+        """Read the option and, if set, wrap the four prediction functions."""
+        self._primordial_rescaling = bool(self.cnc_params.get("emulator_primordial_rescaling", False))
+        if not self._primordial_rescaling:
+            return
+        from cosmocnc_jax.emulators import make_predict_fns_primordial_rescaling
+        self._lnAs_ref = float(self.cnc_params.get("emulator_primordial_lnAs_ref", 3.0))
+        self._ns_ref = float(self.cnc_params.get("emulator_primordial_ns_ref", 0.96))
+        # kept for diagnostics: the unwrapped functions (network inputs as given)
+        self._predict_fns_direct = (self._predict_H, self._predict_DA,
+                                    self._predict_pk_batch, self._predict_der)
+        self._predict_H, self._predict_DA, self._predict_pk_batch, self._predict_der = \
+            make_predict_fns_primordial_rescaling(
+                self._predict_fns_direct, self._emu_param_orders, self._k_arr,
+                self._lnAs_ref, self._ns_ref)
+        self.logger.info(f"emulator_primordial_rescaling: networks evaluated at ln10^10 A_s = "
+                         f"{self._lnAs_ref}, n_s = {self._ns_ref}; P(k) rescaled analytically")
+
+    def _pvd_at_primordial_ref(self):
+        """Copy of the emulator input dictionary with (ln10^10 A_s, n_s) at the reference."""
+        pvd = dict(self._pvd)
+        pvd['ln10^{10}A_s'] = self._lnAs_ref
+        pvd['n_s'] = self._ns_ref
+        return pvd
+
+    def _sigma8_at_lnAs_ref(self):
+        """Top-hat sigma(8 Mpc/h) of the z = 0 P(k) at the current cosmology and n_s, with the
+        amplitude at the reference ln10^10 A_s."""
+        from cosmocnc_jax.emulators import build_cosmo_vec, tophat_sigma_R
+        pkl_keys = [k for k in self._emu_param_orders['pkl'] if k != 'z_pk_save_nonclass']
+        pvd = dict(self._pvd)
+        pvd['ln10^{10}A_s'] = self._lnAs_ref
+        pk0 = self._predict_pk_batch(build_cosmo_vec(pvd, pkl_keys), jnp.zeros(1))
+        return tophat_sigma_R(self._k_arr, jnp.reshape(pk0, (-1,)), 8.0 / self.cosmo_params["h"])
+
+    def _set_amplitude_primordial_rescaling(self):
+        """Closed-form amplitude: sets A_s (and the emulator-input ln10^10 A_s) from sigma_8 in
+        the "sigma_8" mode, and returns the sigma_8 of the current cosmology in both modes."""
+        sigma8_ref = self._sigma8_at_lnAs_ref()
+        if self.amplitude_parameter == "sigma_8":
+            sigma8 = self.cosmo_params["sigma_8"]
+            xp = xp_for(sigma8, sigma8_ref)
+            lnAs = self._lnAs_ref + 2.0 * xp.log(sigma8 / sigma8_ref)
+            A_s = xp.exp(lnAs) / 1e10
+            self.cosmo_params["A_s"] = to_float(A_s)
+            self.As = self.cosmo_params["A_s"]
+            self._pvd['ln10^{10}A_s'] = to_float(lnAs)
+            self._lnAs_ok = True
+            return to_float(sigma8)
+        lnAs = self._pvd['ln10^{10}A_s']
+        xp = xp_for(lnAs, sigma8_ref)
+        return to_float(sigma8_ref * xp.exp(0.5 * (lnAs - self._lnAs_ref)))
+
+    def _build_classy_sz_jax_wrappers(self):
+        """Background / power-spectrum wrapper objects of the classy_sz_jax branch. With the
+        primordial rescaling they are given the reference (ln10^10 A_s, n_s) as network inputs
+        (background quantities do not depend on them) and the P(k) rescaling factor."""
+        rescale = getattr(self, "_primordial_rescaling", False)
+        pvd = self._pvd_at_primordial_ref() if rescale else self._pvd
+        self.power_spectrum = classy_sz_jax_cosmo(self.classy, self.cosmo_params, pvd)
+        self.background_cosmology = classy_sz_jax_cosmo(self.classy, self.cosmo_params, pvd)
+        if rescale:
+            self.power_spectrum._primordial = (self._pvd['ln10^{10}A_s'], self._pvd['n_s'],
+                                               self._lnAs_ref, self._ns_ref)
+            self.background_cosmology._primordial = self.power_spectrum._primordial
+        if hasattr(self, '_predict_H'):
+            self.background_cosmology._predict_H = self._predict_H
+            self.background_cosmology._h_param_order = self._emu_param_orders['h']
+        self.background_cosmology.H0.value = self.cosmo_params["h"]*100.
+
     def _extract_derived_from_jax(self):
         """Extract derived cosmological quantities using direct DER emulator."""
         from cosmocnc_jax.emulators import build_cosmo_vec
 
+        rescale = getattr(self, "_primordial_rescaling", False)
+        if rescale:
+            # closed form: no iterative solve, valid for any amplitude
+            sigma8_rescaled = self._set_amplitude_primordial_rescaling()
         # If sigma_8 is the amplitude parameter, find A_s first
-        if self.amplitude_parameter == "sigma_8":
+        elif self.amplitude_parameter == "sigma_8":
             sigma8_target = self.cosmo_params["sigma_8"]
             A_s, lnAs = self._find_As_from_sigma8_jax(sigma8_target)
             self.cosmo_params["A_s"] = A_s
@@ -451,7 +548,8 @@ class cosmology_model:
         cosmo_vec_der = build_cosmo_vec(self._pvd, self._emu_param_orders['der'])
         der = self._predict_der(cosmo_vec_der)
         # der array: [100*theta_s, sigma8, YHe, z_reio, Neff, tau_rec, z_rec, rs_rec, ra_rec, ...]
-        self.sigma8 = to_float(der[1])
+        # (with the primordial rescaling der[1] is the sigma8 at the REFERENCE spectrum: not used)
+        self.sigma8 = sigma8_rescaled if rescale else to_float(der[1])
         self.cosmo_params["sigma_8"] = self.sigma8
         self.N_eff = to_float(der[4])
         self.z_CMB = to_float(der[6])  # z_rec
@@ -1127,12 +1225,7 @@ class cosmology_model:
             self._extract_derived_from_jax()
 
             # Update wrappers with new params
-            self.power_spectrum = classy_sz_jax_cosmo(self.classy, self.cosmo_params, self._pvd)
-            self.background_cosmology = classy_sz_jax_cosmo(self.classy, self.cosmo_params, self._pvd)
-            if hasattr(self, '_predict_H'):
-                self.background_cosmology._predict_H = self._predict_H
-                self.background_cosmology._h_param_order = self._emu_param_orders['h']
-            self.background_cosmology.H0.value = self.cosmo_params["h"]*100.
+            self._build_classy_sz_jax_wrappers()
 
         elif cosmology_tool == "hmfast":
 
@@ -1297,6 +1390,9 @@ class classy_sz_jax_cosmo:
         # and the emulator's parameter order; used only when the parameters are traced
         self._predict_H = None
         self._h_param_order = None
+        # set by cosmology_model with emulator_primordial_rescaling: (lnAs, n_s, lnAs_ref,
+        # n_s_ref); self.pvd then carries the reference values and P(k) is rescaled below
+        self._primordial = None
 
     def _traced(self):
         return self._predict_H is not None and is_traced(*self.pvd.values())
@@ -1313,6 +1409,9 @@ class classy_sz_jax_cosmo:
         pk, k = self.classy.get_pkl_at_z(redshift, params_values_dict=self.pvd)
         pk = jnp.asarray(pk)
         k = jnp.asarray(k)
+        if self._primordial is not None:
+            from cosmocnc_jax.emulators import primordial_rescaling_factor
+            pk = pk * primordial_rescaling_factor(k, *self._primordial)
 
         k_cutoff = self.cosmo_params.get("k_cutoff", 10.)
         if k_cutoff < 10:

@@ -37,6 +37,7 @@ _CNC_PARAM_KEYS = (
     "obs_select_min", "obs_select_max", "z_min", "z_max",
     # cosmology / hmf
     "cosmology_tool", "camb_accuracy_boost", "camb_pk_var",   # camb_*: cosmology_tool="camb" only (2026-09-04)
+    "emulator_primordial_rescaling", "emulator_primordial_lnAs_ref", "emulator_primordial_ns_ref",
     "M_min", "M_max", "M_min_extended", "M_min_cutoff",
     "hmf_calc", "hmf_type", "mass_definition", "hmf_type_deriv", "fft_mode",
     "hmf_calibration_modes_file",   # optional modes of a perturbation of the Tinker08 mass function; None = off
@@ -233,6 +234,9 @@ class cnc(classy):
     cosmology_tool:  Optional[str] = "classy_sz_jax"
     camb_accuracy_boost: Optional[str] = 1.0        # cosmology_tool="camb" only
     camb_pk_var: Optional[str] = "delta_tot"        # cosmology_tool="camb" only
+    emulator_primordial_rescaling: Optional[str] = False   # classy_sz_jax: emulators at a reference (A_s, n_s), P(k) rescaled analytically
+    emulator_primordial_lnAs_ref: Optional[str] = 3.0
+    emulator_primordial_ns_ref: Optional[str] = 0.96
     M_min : Optional[str] =  1e13
     M_max : Optional[str] =  1e16
     hmf_calc : Optional[str] =  "cnc" #"cnc", "hmf", or "MiraTitan"
@@ -481,8 +485,10 @@ class cnc(classy):
                      "xdep_abundance_src_bin", "xdep_abundance_out_stride", "xdep_abundance_chunk",
                      "bc_xdep_2obs_mass_stride"):
             self.cnc.cnc_params[_key] = int(self.cnc.cnc_params[_key])
-        for _key in ("M_min", "M_max", "camb_accuracy_boost"):
+        for _key in ("M_min", "M_max", "camb_accuracy_boost",
+                     "emulator_primordial_lnAs_ref", "emulator_primordial_ns_ref"):
             self.cnc.cnc_params[_key] = float(self.cnc.cnc_params[_key])
+        self.cnc.cnc_params["emulator_primordial_rescaling"] = bool(self.cnc.cnc_params["emulator_primordial_rescaling"])
         # get_masses: exposed in the YAML as `compute_masses` (Cobaya reserves
         # the get_* prefix for provider methods) and mapped here.
         self.cnc.cnc_params["get_masses"] = self.compute_masses

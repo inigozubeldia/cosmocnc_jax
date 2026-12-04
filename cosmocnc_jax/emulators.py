@@ -282,3 +282,98 @@ def make_sigma8_solver_checked(der_emulator, lnAs_index, lnAs_min, lnAs_max,
                             bisect, None)
 
     return solve
+
+
+# ---- Analytic primordial rescaling (emulator_primordial_rescaling) ----------------------------
+# In linear theory the matter power spectrum depends on the primordial amplitude and tilt only
+# through the primordial spectrum itself:
+#     P(k, z; A_s, n_s) = (A_s / A_s') (k / k_pivot)^(n_s - n_s') P(k, z; A_s', n_s'),
+# exactly (the transfer functions do not depend on A_s or n_s, massive neutrinos included), and
+# the background and recombination quantities do not depend on them at all. The emulators take
+# ln(10^10 A_s) and n_s as inputs and are only valid inside their training range in both. With
+# the rescaling the networks are always evaluated at a fixed reference (A_s', n_s') inside that
+# range and the dependence on (A_s, n_s) is applied in closed form, so it holds for any value.
+
+PRIMORDIAL_K_PIVOT = 0.05   # Mpc^-1, the pivot scale at which A_s is defined (CLASS / CAMB default)
+
+
+def primordial_rescaling_factor(k_arr, lnAs, n_s, lnAs_ref, n_s_ref, k_pivot=PRIMORDIAL_K_PIVOT):
+    """P(k; A_s, n_s) / P(k; A_s', n_s') for the linear matter power spectrum. k in Mpc^-1;
+    lnAs = ln(10^10 A_s)."""
+    return jnp.exp(lnAs - lnAs_ref) * jnp.power(jnp.asarray(k_arr) / k_pivot, n_s - n_s_ref)
+
+
+_TOPHAT_SIGMA_N_FINE = 20000
+
+
+@jax.jit
+def tophat_sigma_R(k_arr, pk, R):
+    """sigma(R) = sqrt( int dlnk k^3 P(k) W^2(kR) / (2 pi^2) ), top-hat window, on a fine grid in
+    ln k (log-log interpolation of the tabulated P). k in Mpc^-1, P in Mpc^3, R in Mpc."""
+    lnk = jnp.log(jnp.asarray(k_arr))
+    lk = jnp.linspace(lnk[0], lnk[-1], _TOPHAT_SIGMA_N_FINE)
+    kk = jnp.exp(lk)
+    P = jnp.exp(jnp.interp(lk, lnk, jnp.log(pk)))
+    x = kk * R
+    W = 3.0 * (jnp.sin(x) - x * jnp.cos(x)) / x**3
+    y = kk**3 * P * W**2
+    return jnp.sqrt(jnp.sum(0.5 * (y[1:] + y[:-1]) * (lk[1:] - lk[:-1])) / (2.0 * jnp.pi**2))
+
+
+def make_predict_fns_primordial_rescaling(predict_fns, param_orders, k_arr, lnAs_ref, n_s_ref,
+                                          k_pivot=PRIMORDIAL_K_PIVOT):
+    """Wrap the four prediction functions of make_predict_fns so that the networks are evaluated
+    at the reference primordial spectrum whatever (ln10^10 A_s, n_s) the input vector carries.
+
+    Same signatures as the wrapped functions, so no consumer changes:
+      * H, D_A: evaluated at the reference (they do not depend on A_s, n_s).
+      * P(k, z): evaluated at the reference and multiplied by primordial_rescaling_factor at the
+        (ln10^10 A_s, n_s) of the input vector.
+      * derived parameters: evaluated at the reference. Every entry but sigma8 is independent of
+        (A_s, n_s); the sigma8 entry is the emulator's value AT THE REFERENCE and must not be
+        used as the sigma8 of the input cosmology (the caller computes it from the rescaled P(k)).
+
+    Args:
+        predict_fns: (predict_H, predict_DA, predict_pk_batch, predict_der) from make_predict_fns
+        param_orders: dict from init_emulators
+        k_arr: (n_k,) wavenumbers of the P(k) emulator, Mpc^-1
+        lnAs_ref, n_s_ref: reference ln(10^10 A_s) and n_s, inside the training range
+    """
+    predict_H, predict_DA, predict_pk_batch, predict_der = predict_fns
+    k_arr = jnp.asarray(k_arr)
+    lnAs_ref = float(lnAs_ref)
+    n_s_ref = float(n_s_ref)
+
+    def _indices(key):
+        order = [p for p in param_orders[key] if p != 'z_pk_save_nonclass']
+        return order.index('ln10^{10}A_s'), order.index('n_s')
+
+    iA_h, iN_h = _indices('h')
+    iA_da, iN_da = _indices('da')
+    iA_pk, iN_pk = _indices('pkl')
+    iA_der, iN_der = _indices('der')
+
+    def _at_ref(vec, iA, iN):
+        return jnp.asarray(vec).at[iA].set(lnAs_ref).at[iN].set(n_s_ref)
+
+    @jax.jit
+    def predict_H_at_z(cosmo_vec_h, z_vec):
+        return predict_H(_at_ref(cosmo_vec_h, iA_h, iN_h), z_vec)
+
+    @jax.jit
+    def predict_DA_at_z(cosmo_vec_da, z_vec):
+        return predict_DA(_at_ref(cosmo_vec_da, iA_da, iN_da), z_vec)
+
+    @jax.jit
+    def predict_pk_batch_rescaled(cosmo_vec_pkl, z_vec):
+        cosmo_vec_pkl = jnp.asarray(cosmo_vec_pkl)
+        pk_ref = predict_pk_batch(_at_ref(cosmo_vec_pkl, iA_pk, iN_pk), z_vec)
+        fac = primordial_rescaling_factor(k_arr, cosmo_vec_pkl[iA_pk], cosmo_vec_pkl[iN_pk],
+                                          lnAs_ref, n_s_ref, k_pivot)
+        return pk_ref * fac          # the factor broadcasts on the last (k) axis
+
+    @jax.jit
+    def predict_der_at_ref(cosmo_vec_der):
+        return predict_der(_at_ref(cosmo_vec_der, iA_der, iN_der))
+
+    return predict_H_at_z, predict_DA_at_z, predict_pk_batch_rescaled, predict_der_at_ref
