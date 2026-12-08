@@ -100,6 +100,9 @@ _SR_INPUT_PARAMS = (
     "sigma_lnq_m_szifi", # [2026-08-29] mass-running of sigma_lnq
     "dalpha_szifi",  # [2026-08-19] faint-end slope offset (broken power law)
     "dbeta_szifi",   # low-redshift E(z)-exponent offset (broken redshift evolution)
+    # size-dependent amplitude of the observed S/N (response of the matched-filter finder),
+    # defined by the survey file; absent from a run = not applied
+    "resp_a0_szifi", "resp_a1_szifi", "resp_a2_szifi", "resp_as_szifi",
     "q_cutoff",      # [2026-08-27] selection cutoff as a sampled nuisance; when not
                      # sampled, calculate() falls back to the cnc_params mirror
     "dof",           # [2026-08-27] same, for optional dof-marginalization variants
@@ -592,6 +595,8 @@ class cnc(classy):
         assign_parameter_value(scal_rel_params,params_values,"sigma_lnq_m_szifi")  # [2026-08-29]
         assign_parameter_value(scal_rel_params,params_values,"dalpha_szifi")   # [2026-08-19]
         assign_parameter_value(scal_rel_params,params_values,"dbeta_szifi")    # broken redshift evolution
+        for _name in ("resp_a0_szifi","resp_a1_szifi","resp_a2_szifi","resp_as_szifi"):  # finder-response amplitude
+            assign_parameter_value(scal_rel_params,params_values,_name)
 
         # weak-lensing 10-parameter calibration (mass slopes + per-z-bin
         # bias/scatter amplitudes; joint Gaussian prior supplied by the analysis).
