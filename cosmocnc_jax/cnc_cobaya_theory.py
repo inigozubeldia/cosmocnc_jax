@@ -251,6 +251,11 @@ class cnc(classy):
     power_spectrum_type : Optional[str] =  "cosmopower"
     cosmo_amplitude_parameter : Optional[str] =  "sigma_8" #"sigma_8" or "A_s"
     scalrel_type_deriv : Optional[str] =  "analytical" #"analytical" or "numerical"
+    # Whole evaluation as ONE compiled function (cluster_number_counts.build_compiled_log_lik). Off by default.
+    # Built at the first evaluation of each process, after an ordinary evaluation of the same point, and
+    # checked against it (see _calculate_compiled). Requires a survey file whose per-evaluation methods accept traced values.
+    compiled_log_lik : Optional[bool] = False
+    compiled_log_lik_check_tol : Optional[float] = 1e-6
     interp_tinker : Optional[str] =  "linear" #"analytical" or "numerical"
     padding_fraction : Optional[str] =  0.
 
@@ -679,6 +684,9 @@ class cnc(classy):
         scal_rel_params['q_mean_cutoff'] = self.cnc.cnc_params.get("q_mean_cutoff", None)
         assign_parameter_value(scal_rel_params,params_values,"q_mean_cutoff")
 
+        if self.compiled_log_lik and self._calculate_compiled(state, want_derived, params_values):
+            return
+
         self.cnc.update_params(cosmo_params,scal_rel_params)
 
         # Gather products
@@ -752,6 +760,86 @@ class cnc(classy):
 
             method = getattr(self.cnc, collector.method)
             state[product] = method()
+            if collector.method == "get_log_lik":
+                state[product] = self._guard_n_tot(state[product], getattr(self.cnc, "n_tot", None))
+
+        self._ordinary_log_lik_done = True
+
+    @staticmethod
+    def _n_tot_bad(n_tot):
+        """True if the expected number of objects is not a finite positive number."""
+        if n_tot is None:
+            return False
+        try:
+            n = float(np.asarray(n_tot))
+        except Exception:
+            return False
+        return (not np.isfinite(n)) or n <= 0.
+
+    def _guard_n_tot(self, log_lik, n_tot):
+        """An unbinned likelihood evaluated with a zero or non-finite expected number of objects is a failed
+        evaluation (its Poisson term is missing): reject the point instead of returning the remaining terms."""
+        if self.cnc.cnc_params.get("likelihood_type", "unbinned") == "unbinned" and self._n_tot_bad(n_tot):
+            self.logger.warning(f"expected number of objects is {n_tot}: evaluation rejected (log_lik = -inf)")
+            return -np.inf
+        return log_lik
+
+    def _calculate_compiled(self, state, want_derived, params_values):
+        """Evaluation through the single compiled function. Returns False when the function is not built yet
+        (the caller then runs the ordinary path, after which it is built at the next call)."""
+        cnc = self.cnc
+        if getattr(self, "_compiled_fn", None) is None:
+            if not getattr(self, "_ordinary_log_lik_done", False):
+                return False            # first call of the process: ordinary evaluation (also builds the caches)
+            cosmo_names = set(cnc._COMPILED_COSMO_NAMES) | {"H0"}
+            names, unknown = [], []
+            for k in params_values:
+                if k in cosmo_names or k in cnc.scal_rel_params:
+                    names.append(k)
+                else:
+                    unknown.append(k)
+            if unknown:
+                raise ValueError(f"compiled_log_lik: input parameters with no route into the compiled function: {unknown}")
+            products = {c.method for c in self.collectors.values()}
+            if products != {"get_log_lik"}:
+                raise NotImplementedError(f"compiled_log_lik provides the log-likelihood only; requested: {sorted(products)}")
+            supported = {"theta_mc", "sigma_8", "A_s", "Om0"}
+            if not set(self.output_params) <= supported:
+                raise NotImplementedError(f"compiled_log_lik: derived parameters not available: {sorted(set(self.output_params) - supported)}")
+            self._compiled_names = names
+            self._compiled_fn = cnc.build_compiled_log_lik(names)
+            # check against the ordinary path at this point, in this process
+            cnc.update_params(cnc.cosmo_params, cnc.scal_rel_params)
+            ref = float(np.asarray(cnc.get_log_lik())); ref_n = float(np.asarray(cnc.n_tot))
+            out = self._compiled_eval(params_values)
+            if np.isfinite(ref):
+                if not (abs(out["log_lik"] - ref) < self.compiled_log_lik_check_tol and abs(out["n_tot"] - ref_n) < self.compiled_log_lik_check_tol * max(1., abs(ref_n))):
+                    raise RuntimeError(f"compiled_log_lik disagrees with the ordinary path: log_lik {out['log_lik']} against {ref}, n_tot {out['n_tot']} against {ref_n}")
+                self.logger.info(f"compiled log-likelihood built for {len(names)} parameters; against the ordinary path: log_lik {out['log_lik'] - ref:+.2e}, n_tot {out['n_tot'] - ref_n:+.2e}")
+            else:
+                self.logger.warning("compiled log-likelihood built at a point where the ordinary path is not finite: not checked")
+        else:
+            out = self._compiled_eval(params_values)
+        log_lik = self._guard_n_tot(out["log_lik"], out["n_tot"])
+        if not np.isfinite(log_lik):
+            log_lik = -np.inf
+        self.compiled_last = out
+        derived = {p: out[p] for p in self.output_params}
+        if want_derived:
+            state["derived"] = derived
+        self.logger.info(f"Derived parameters: {derived}")
+        self.logger.info(f"compiled: Total clusters: {out['n_tot']:.5f}; Time: {out['time']:.5f}; log_lik: {log_lik:.5f}")
+        for product in self.collectors:
+            state[product] = log_lik
+        return True
+
+    def _compiled_eval(self, params_values):
+        import time as _time
+        t0 = _time.perf_counter()
+        theta = np.array([float(params_values[k]) for k in self._compiled_names], dtype=np.float64)
+        out = {k: float(np.asarray(v)) for k, v in self._compiled_fn(theta).items()}
+        out["time"] = _time.perf_counter() - t0
+        return out
 
         # exit(0)
 
