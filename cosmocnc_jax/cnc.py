@@ -2856,7 +2856,36 @@ class cluster_number_counts:
             out.block_until_ready()
             return out
 
-        if n_groups <= 1 and use_xdep_fast:
+        if n_groups <= 1 and self._xdep_fast and is_traced(self.hmf_matrix):
+
+            # Inside a whole-evaluation trace: the same graded choice as _tensor_checked, made by
+            # the compiled code (jax.lax.cond executes only the branch taken): the first setting
+            # whose error estimate is within the tolerance, the standard kernel if none is. The
+            # estimate is the largest over all patches (one call), so the choice is the same as,
+            # or finer than, the per-group choice of the ordinary path. A NaN estimate fails the
+            # comparison and moves on to the next setting, as there.
+            _xargs = (self.hmf_matrix, self.ln_M, self.obs_select_vec,
+                      all_layer_args_patched, all_deriv_args_patched,
+                      all_scatters, all_cutoff_vals, all_apply_cutoffs,
+                      sigma_scatter_min, skyfracs_arr, pad_abundance, sigma_x_l0)
+            _xtol = self._xdep_fast_tol
+
+            def _graded(i_lv):
+                if i_lv == len(self._xdep_levels):
+                    return self._jit_abundance_tensor(*_xargs)
+                e = jnp.max(self._jit_xdep_estimate[i_lv](*_xargs))
+                return jax.lax.cond(e <= _xtol,
+                                    lambda: self._jit_xdep_tensor[i_lv](*_xargs)[0],
+                                    lambda: _graded(i_lv + 1))
+
+            tensor = _graded(0)
+            (self.abundance_tensor, self.n_obs_matrix, self.n_tot_vec,
+             abundance_matrix_out, n_z_vec_out, n_tot_out,
+             self.dndz_hmf, self.n_tot_hmf) = self._jit_abundance_integrals(
+                tensor, self.hmf_matrix, self.ln_M, self.obs_select_vec,
+                self.redshift_vec, total_skyfrac)
+
+        elif n_groups <= 1 and use_xdep_fast:
 
             tensor = _tensor_checked(all_layer_args_patched, all_deriv_args_patched,
                                      all_scatters, skyfracs_arr, sigma_x_l0)
